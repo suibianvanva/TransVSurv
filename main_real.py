@@ -1,165 +1,146 @@
+"""Main training and benchmarking script for the real-world cohorts (Weitang & Kunshan).
+
+Implements the full experimental protocol from Section 2.5:
+  1. Patient-level 80/20 stratified split on Weitang (internal cohort).
+  2. 5-fold patient-stratified cross-validation inside the 80% training pool to select
+     the median optimal epoch under the Section 2.3 Composite Loss.
+  3. Retraining on the entire 80% training pool for the median optimal epoch.
+  4. Evaluation on both internal (Weitang 20% test) and external (Kunshan) cohorts across
+     all baselines using time-dependent C-index, IPCW Brier score, and dynamic AUC with
+     1,000-replicate patient-level bootstrap 95% confidence intervals.
+"""
+
+import argparse
+import os
+import random
+import sys
 import warnings
-warnings.filterwarnings('ignore')
-import os, sys, random
+
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
 
+warnings.filterwarnings('ignore')
 sys.path.insert(0, '.')
-from experiment_config import (
-    TEMPORAL_FEATURES, STATIC_FEATURES, N_EVENTS,
-    LOOKBACK, PRED_TIME, load_aligned_data,
-    fit_temporal_scaler, apply_temporal_scaler, patient_stratified_split,
-    patient_stratified_kfold, subset_by_ids,
+
+from engine import (
+    CLASSICAL_MODEL_NAMES,
+    DEEP_MODEL_NAMES,
+    metrics_to_rows,
+    run_classical_experiment,
+    run_deep_experiment,
 )
-from Data_utils import TimeSeriesDataset
-from VSL_transformer import VSL_Transformer
-
-seed = 1234
-random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-HP = dict(num_heads=16, num_layers=2, hidden_dim=256, d_model=512, dropout=0.2071)
-LR = 0.000201
-WD = 0.0011
-BATCH = 256
-NUM_WORKERS = int(os.environ.get('TRANSVSURV_WORKERS', '12'))
-PATIENCE = 5
-MAX_EPOCHS = 100
-
-
-def make_loader(df, stride, scaler=None, bs=BATCH, shuffle=None):
-    if scaler is not None:
-        df = apply_temporal_scaler(df, scaler)
-    ds = TimeSeriesDataset(df, TEMPORAL_FEATURES, STATIC_FEATURES, 'ID', 'time_idx',
-                           LOOKBACK, PRED_TIME, 'event', 'time', 'final_event', stride)
-    return DataLoader(ds, batch_size=bs,
-                      shuffle=(shuffle if shuffle is not None else stride > 0),
-                      collate_fn=TimeSeriesDataset.collate_fn,
-                      num_workers=NUM_WORKERS, persistent_workers=(NUM_WORKERS > 0),
-                      pin_memory=(device.type == 'cuda'))
+from experiment_config import (
+    EVAL_TIMES,
+    EVENT_CODES,
+    LOOKBACK,
+    PRED_TIME,
+    STATIC_FEATURES,
+    TEMPORAL_FEATURES,
+    fit_temporal_scaler,
+    load_aligned_data,
+    patient_stratified_kfold,
+    patient_stratified_split,
+    subset_by_ids,
+)
 
 
-def build_model(use_residual=True):
-    return VSL_Transformer(
-        temporal_len=len(TEMPORAL_FEATURES), static_len=len(STATIC_FEATURES),
-        lookback_time=LOOKBACK, pred_time=PRED_TIME, n_events=N_EVENTS,
-        temporal_variable_names=TEMPORAL_FEATURES, static_variable_names=STATIC_FEATURES,
-        use_residual=use_residual, **HP).to(device)
-
-
-def _to_device(batch):
-    return [x.to(device) for x in batch]
-
-
-def pure_nll_loss(y_pred, y_true, eps=1e-7):
-    y_pred = torch.clamp(y_pred, min=eps, max=1 - eps)
-    h_sum = y_pred.sum(dim=-1)
-    survive_prob = torch.clamp(1.0 - h_sum, min=eps)
-    valid_mask = (y_true != -1)
-    event_mask = (y_true > 0)
-    no_event_mask = (y_true == 0) & valid_mask
-    event_indices = (y_true - 1).clamp(min=0).long()
-    event_hazards = y_pred.gather(-1, event_indices.unsqueeze(-1)).squeeze(-1)
-    event_loss = -torch.log(event_hazards + eps)
-    no_event_loss = -torch.log(survive_prob + eps)
-    loss = torch.where(event_mask, event_loss,
-                       torch.where(no_event_mask, no_event_loss, torch.zeros_like(h_sum)))
-    return (loss * valid_mask).sum() / (valid_mask.sum() + eps)
-
-
-def loss_pure_nll(y_pred, y_true, survival_times=None, final_events=None,
-                  model=None, l2_lambda=0.0001, **kwargs):
-    nll = pure_nll_loss(y_pred, y_true)
-    l2 = torch.tensor(0.0, device=y_pred.device)
-    if l2_lambda > 0 and model is not None:
-        for p in model.parameters():
-            if p.requires_grad:
-                l2 = l2 + torch.norm(p, 2) ** 2
-        l2 = l2_lambda * l2
-    total = nll + l2
-    return total, {'total': total.item(), 'nll': nll.item(), 'ranking': 0, 'l2': l2.item()}
-
-
-def train_model(model, train_loader, val_loader, fixed_epochs=None, log_prefix=''):
-    opt = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WD)
-    best_val = float('inf')
-    best_state = None
-    best_epoch = 0
-    patience = 0
-    n_epochs = MAX_EPOCHS if fixed_epochs is None else fixed_epochs
-    for epoch in range(n_epochs):
-        model.train()
-        train_ld = None
-        for batch in train_loader:
-            tf, sf, ev, ti, tg, tm, sm, st, fe, mask = _to_device(batch)
-            opt.zero_grad()
-            pred, _ = model(tf, sf, mask, ti, temporal_missing_mask=tm, static_missing_mask=sm)
-            loss, train_ld = loss_pure_nll(pred, tg, st, fe, model=model)
-            loss.backward()
-            opt.step()
-        model.eval()
-        vl = 0.0
-        with torch.no_grad():
-            for batch in val_loader:
-                tf, sf, ev, ti, tg, tm, sm, st, fe, mask = _to_device(batch)
-                pred, _ = model(tf, sf, mask, ti, temporal_missing_mask=tm, static_missing_mask=sm)
-                l, _ = loss_pure_nll(pred, tg, st, fe, model=model)
-                vl += l.item()
-        vl /= max(len(val_loader), 1)
-        if train_ld is not None:
-            print(f"{log_prefix}Ep{epoch+1}/{n_epochs}: val={vl:.4f} | NLL={train_ld['nll']:.5f} (pure NLL, no ranking)", flush=True)
-        else:
-            print(f"{log_prefix}Epoch {epoch+1}/{n_epochs}: val_loss={vl:.4f}", flush=True)
-        if fixed_epochs is None:
-            if vl < best_val:
-                best_val = vl
-                best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-                best_epoch = epoch + 1
-                patience = 0
-            else:
-                patience += 1
-                if patience >= PATIENCE:
-                    break
-    if best_state is not None:
-        model.load_state_dict(best_state)
-    return model, best_val, best_epoch
+def set_seed(seed: int = 1234):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 def main():
+    parser = argparse.ArgumentParser(description='TransVSurv Real-World Benchmark')
+    parser.add_argument(
+        '--models', nargs='+',
+        default=DEEP_MODEL_NAMES + CLASSICAL_MODEL_NAMES,
+        help='Models to run (default: all deep and classical models)',
+    )
+    parser.add_argument('--alpha', type=float, default=0.5, help='Composite loss balance alpha')
+    parser.add_argument('--loss', choices=['composite', 'nll'], default='composite')
+    parser.add_argument('--max_epochs', type=int, default=100)
+    parser.add_argument('--patience', type=int, default=5)
+    parser.add_argument('--batch_size', type=int, default=256)
+    parser.add_argument('--n_bootstrap', type=int, default=1000)
+    parser.add_argument('--seed', type=int, default=1234)
+    parser.add_argument('--num_workers', type=int, default=int(os.environ.get('TRANSVSURV_WORKERS', '0')))
+    parser.add_argument('--output_dir', type=str, default='results/real_world')
+    args = parser.parse_args()
+
+    set_seed(args.seed)
+    os.makedirs(args.output_dir, exist_ok=True)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
     wt, ks = load_aligned_data()
-    print(f"相城: {wt['ID'].nunique()}人 {len(wt)}行; 昆山: {ks['ID'].nunique()}人 {len(ks)}行")
+    print(f"Weitang: {wt['ID'].nunique()} subjects, {len(wt)} records | "
+          f"Kunshan: {ks['ID'].nunique()} subjects, {len(ks)} records")
 
-    rest_ids, test_ids = patient_stratified_split(wt, 0.2, seed)
-    print(f"内部测试: {len(test_ids)}人, 训练池(80%): {len(rest_ids)}人")
-    folds = patient_stratified_kfold(wt, rest_ids, 5, seed)
+    rest_ids, test_ids = patient_stratified_split(wt, 0.2, args.seed)
+    train_pool_df = subset_by_ids(wt, rest_ids)
+    internal_test_df = subset_by_ids(wt, test_ids)
+    folds = patient_stratified_kfold(wt, rest_ids, 5, args.seed)
 
-    best_epochs = []
-    for f, (tr_ids, va_ids) in enumerate(folds):
-        print(f"\n--- CV Fold {f+1}/5 (train={len(tr_ids)}, val={len(va_ids)}) ---")
-        tr = subset_by_ids(wt, tr_ids)
-        va = subset_by_ids(wt, va_ids)
-        scaler = fit_temporal_scaler(tr)
-        trl = make_loader(tr, 1, scaler)
-        val = make_loader(va, 1, scaler)
-        model = build_model()
-        model, bvl, bep = train_model(model, trl, val, log_prefix=f'  F{f+1} ')
-        best_epochs.append(bep)
-        print(f"  F{f+1} best_val={bvl:.4f} best_epoch={bep}", flush=True)
+    all_rows = []
+    for name in args.models:
+        key = name.lower()
+        print(f"\n=== Running {name} ===")
+        if key in DEEP_MODEL_NAMES:
+            res = run_deep_experiment(
+                model_name=key,
+                train_pool_df=train_pool_df,
+                folds=folds,
+                internal_test_df=internal_test_df,
+                temporal_features=TEMPORAL_FEATURES,
+                static_features=STATIC_FEATURES,
+                lookback=LOOKBACK,
+                pred_time=PRED_TIME,
+                eval_horizons=EVAL_TIMES,
+                event_codes=EVENT_CODES,
+                fit_scaler_fn=fit_temporal_scaler,
+                subset_fn=subset_by_ids,
+                external_test_df=ks,
+                use_composite_loss=(args.loss == 'composite'),
+                alpha=args.alpha,
+                max_epochs=args.max_epochs,
+                patience=args.patience,
+                batch_size=args.batch_size,
+                n_bootstrap=args.n_bootstrap,
+                seed=args.seed,
+                device=device,
+                num_workers=args.num_workers,
+            )
+            if key == 'transvsurv':
+                torch.save(res['model'].state_dict(), os.path.join(args.output_dir, 'transvsurv_final.pt'))
+        elif key in CLASSICAL_MODEL_NAMES:
+            res = run_classical_experiment(
+                model_name=key,
+                train_pool_df=train_pool_df,
+                internal_test_df=internal_test_df,
+                temporal_features=TEMPORAL_FEATURES,
+                static_features=STATIC_FEATURES,
+                lookback=LOOKBACK,
+                pred_time=PRED_TIME,
+                eval_horizons=EVAL_TIMES,
+                event_codes=EVENT_CODES,
+                external_test_df=ks,
+                n_bootstrap=args.n_bootstrap,
+                seed=args.seed,
+            )
+        else:
+            raise ValueError(f"Unsupported model: {name}")
 
-    retrain_epochs = int(np.median(best_epochs))
-    print(f"\nCV完成. 各折best_epoch={best_epochs}, 中位数={retrain_epochs} (用于重训)")
+        all_rows.extend(metrics_to_rows(name, res['internal_metrics'], 'internal', EVAL_TIMES, EVENT_CODES))
+        all_rows.extend(metrics_to_rows(name, res['external_metrics'], 'external', EVAL_TIMES, EVENT_CODES))
 
-    print("\n=== 在80%训练池上重训最终模型 ===")
-    rest = subset_by_ids(wt, rest_ids)
-    scaler = fit_temporal_scaler(rest)
-    rest_loader = make_loader(rest, 1, scaler)
-
-    monitor_val = make_loader(subset_by_ids(wt, folds[0][1]), 1, scaler)
-    final_model = build_model()
-    final_model, _, _ = train_model(final_model, rest_loader, monitor_val, fixed_epochs=retrain_epochs,
-                                    log_prefix='  retrain ')
+    summary_df = pd.DataFrame(all_rows)
+    out_csv = os.path.join(args.output_dir, 'benchmark_summary.csv')
+    summary_df.to_csv(out_csv, index=False)
+    print(f"\nSaved complete benchmark summary to {out_csv}")
+    print(summary_df.to_string(index=False))
 
 
 if __name__ == '__main__':

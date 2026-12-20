@@ -73,21 +73,28 @@ class VSL_Transformer(nn.Module):
                  dropout=0.5,
                  temporal_variable_names=None,
                  static_variable_names=None,
-                 use_residual=True
+                 use_residual=True,
+                 use_vsl=True
                  ):
         super(VSL_Transformer, self).__init__()
         self.layer_norm = nn.LayerNorm(d_model)
         self.feature_embedding = FeatureEmbedding(d_model)
+        self.use_vsl = use_vsl
 
-
-        self.vsl = VSL(
-            d_model=d_model,
-            static_len=static_len,
-            temporal_len=temporal_len,
-            dropout=dropout,
-            temporal_variable_names=temporal_variable_names,
-            static_variable_names=static_variable_names
-        )
+        if use_vsl:
+            self.vsl = VSL(
+                d_model=d_model,
+                static_len=static_len,
+                temporal_len=temporal_len,
+                dropout=dropout,
+                temporal_variable_names=temporal_variable_names,
+                static_variable_names=static_variable_names
+            )
+            self.no_vsl_proj = None
+        else:
+            self.vsl = None
+            self.no_vsl_proj = nn.Linear((temporal_len + static_len) * d_model, d_model)
+            nn.init.xavier_uniform_(self.no_vsl_proj.weight)
 
         self.position_encoding = PositionalEncoding(d_model, lookback_time)
 
@@ -128,11 +135,22 @@ class VSL_Transformer(nn.Module):
         temporal_embedded = self.layer_norm(temporal_embedded)
 
 
-        temporal_features, temporal_weights, static_weights = self.vsl(
-            temporal_embedded, static_embedded,
-            temporal_missing_mask=temporal_missing_mask,
-            static_missing_mask=static_missing_mask
-        )
+        if self.use_vsl:
+            temporal_features, temporal_weights, static_weights = self.vsl(
+                temporal_embedded, static_embedded,
+                temporal_missing_mask=temporal_missing_mask,
+                static_missing_mask=static_missing_mask
+            )
+        else:
+            bsz, seq_len, _, _ = temporal_embedded.shape
+            if temporal_missing_mask is not None:
+                temporal_embedded = temporal_embedded.masked_fill(temporal_missing_mask.unsqueeze(-1), 0.0)
+            if static_missing_mask is not None:
+                static_embedded = static_embedded.masked_fill(static_missing_mask.unsqueeze(-1), 0.0)
+            static_exp = static_embedded.unsqueeze(1).expand(bsz, seq_len, -1, -1)
+            combined = torch.cat([temporal_embedded, static_exp], dim=-2).reshape(bsz, seq_len, -1)
+            temporal_features = self.no_vsl_proj(combined)
+            temporal_weights, static_weights = None, None
 
 
         temporal_features = temporal_features + time_embedded

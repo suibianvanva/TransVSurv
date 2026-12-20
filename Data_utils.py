@@ -79,6 +79,24 @@ class TimeSeriesDataset(Dataset):
     def __len__(self):
         return len(self.windows)
 
+    def get_window_metadata(self):
+        """Return (patient_id, landmark_time, duration, final_event) aligned with windows."""
+        rows = []
+        for pid, pred_start in self.windows:
+            d = self._pdata[pid]
+            landmark_t = float(d['time_idx'][pred_start - 1])
+            surv_t = float(d['survival_time']) if d['survival_time'] is not None else float(d['time_idx'][-1])
+            dur = max(0.0, surv_t - landmark_t)
+            fe = int(d['final_event']) if d['final_event'] is not None else 0
+            rows.append({
+                'patient_id': pid,
+                'pred_start': int(pred_start),
+                'landmark_time': landmark_t,
+                'duration': dur,
+                'event': fe,
+            })
+        return rows
+
     def __getitem__(self, idx):
         patient_id, pred_start = self.windows[idx]
         d = self._pdata[patient_id]
