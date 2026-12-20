@@ -28,8 +28,3 @@ Official implementation of **TransVSurv**, a Transformer-based dynamic competing
 ```bash
 pip install -r requirements.txt
 ```
-
-
-# Interpretability analysis (VSL weights, attention heatmaps, permutation importance)
-python interpretability.py
-```
