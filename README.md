@@ -29,30 +29,6 @@ Official implementation of **TransVSurv**, a Transformer-based dynamic competing
 pip install -r requirements.txt
 ```
 
-## Quick Verification (Synthetic Data)
-
-Run the end-to-end verification test (synthetic data generation, composite loss, all deep & classical baselines, metrics, and patient-level bootstrap):
-
-```bash
-python test_pipeline.py
-```
-
-Run the full simulation study (Supplementary Tables 4–6):
-
-```bash
-python run_simulation.py --setting both
-```
-
-## Real-World Cohort Evaluation
-
-Place the aligned cohort CSV files (`Data/相城训练数据.csv` and `Data/昆山外部验证数据.csv`, available upon reasonable request due to clinical privacy/ethics restrictions) in `Data/`, then run:
-
-```bash
-# Full benchmark across TransVSurv and all 10 baselines with 1,000-replicate patient-level bootstrap
-python main_real.py
-
-# Ablation study (Table 7)
-python ablation.py
 
 # Interpretability analysis (VSL weights, attention heatmaps, permutation importance)
 python interpretability.py
